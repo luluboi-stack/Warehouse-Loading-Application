@@ -226,6 +226,10 @@ export default function App() {
   const [dockInputText, setDockInputText] = useState<string>("");
   const [bundle, setBundle] = useState<DockBundle | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>("");
+  const [infoMsg, setInfoMsg] = useState<string>("");
+  const [warnMsg, setWarnMsg] = useState<string>("");
+  // part_number -> picklist line, for the active picklist (null = no active picklist)
+  const [pickMap, setPickMap] = useState<Record<string, any> | null>(null);
   const [copiedField, setCopiedField] = useState<"PARTS" | "QTYS" | null>(null);
 
   const [partQuery, setPartQuery] = useState<string>("");
@@ -259,6 +263,9 @@ export default function App() {
   const [expandedPicklistId, setExpandedPicklistId] = useState<string | null>(null);
   const [expandedPicklist, setExpandedPicklist] = useState<any>(null);
   const [histPickFilter, setHistPickFilter] = useState<string>("NOT_SCANNED");
+  const [partSearch, setPartSearch] = useState<string>("");
+  const [partSearchResult, setPartSearchResult] = useState<any>(null);
+  const [partSearchError, setPartSearchError] = useState<string>("");
   const [lockIssues, setLockIssues] = useState<any[] | null>(null);
   const [lockReason, setLockReason] = useState<string>("");
   const [auditDock, setAuditDock] = useState<string>("ALL");
@@ -279,11 +286,30 @@ export default function App() {
   const obdInputRef = useRef<HTMLInputElement>(null);
   const truckInputRef = useRef<HTMLInputElement>(null);
 
+  const loadPickMap = async (): Promise<Record<string, any> | null> => {
+    try {
+      const res = await fetch(`${API}/picklist`);
+      if (!res.ok) return pickMap;
+      const data = await res.json();
+      if (!data.picklist) {
+        setPickMap(null);
+        return null;
+      }
+      const map: Record<string, any> = {};
+      for (const l of data.lines || []) map[l.part_number] = l;
+      setPickMap(map);
+      return map;
+    } catch {
+      return pickMap;
+    }
+  };
+
   const loadOverview = async () => {
     try {
       const res = await fetch(`${API}/docks/overview`);
       if (res.ok) setDocksOverview(await res.json());
     } catch {}
+    loadPickMap();
   };
 
   const loadPartsList = async (q = "") => {
@@ -463,6 +489,23 @@ export default function App() {
     } catch {}
   };
 
+  const runPartSearch = async (raw?: string) => {
+    const q = (raw ?? partSearch).trim();
+    setPartSearchError("");
+    if (q.length < 2) {
+      setPartSearchResult(null);
+      return;
+    }
+    try {
+      const res = await fetch(`${API}/picklist/search?q=${encodeURIComponent(q)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Search failed");
+      setPartSearchResult(data);
+    } catch (err: any) {
+      setPartSearchError(err.message);
+    }
+  };
+
   const loadDashboard = async () => {
     try {
       const res = await fetch(`${API}/dashboard`);
@@ -540,15 +583,17 @@ export default function App() {
     }
   };
 
-  const handleSelectDock = async (dockRaw: string) => {
+  const handleSelectDock = async (dockRaw: string, forTab: TabKey = tab) => {
     setErrorMsg("");
+    setInfoMsg("");
+    setWarnMsg("");
     const clean = dockRaw.trim().toUpperCase();
     if (!clean) return;
     const dock = /^\d+$/.test(clean) ? `DOCK-${clean}` : clean;
 
     try {
-      const endpoint = tab === "STAGING" ? `${API}/docks/${dock}/session` : `${API}/docks/${dock}/active`;
-      const method = tab === "STAGING" ? "POST" : "GET";
+      const endpoint = forTab === "STAGING" ? `${API}/docks/${dock}/session` : `${API}/docks/${dock}/active`;
+      const method = forTab === "STAGING" ? "POST" : "GET";
       const res = await fetch(endpoint, { method });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to load dock");
@@ -561,12 +606,37 @@ export default function App() {
       setObdInput(data.session?.obd_number || "");
       setTruckInput(data.session?.truck_number || "");
       loadOverview();
-      if (tab === "STAGING" && data.session?.status === "STAGING") {
+      if (forTab === "STAGING" && data.session?.status === "STAGING") {
         setTimeout(() => partInputRef.current?.focus(), 50);
       }
     } catch (err: any) {
       setErrorMsg(err.message);
     }
+  };
+
+  // Dashboard tile click: open the live screen for the dock's current stage.
+  const openDockProcess = (d: any) => {
+    if (d.status === "READY_FOR_LOADING" || d.status === "KEPT") {
+      setTab("LOADING");
+      handleSelectDock(d.dock_number, "LOADING");
+      return;
+    }
+    setTab("STAGING");
+    if (d.status === "STAGING") {
+      handleSelectDock(d.dock_number, "STAGING");
+      return;
+    }
+    // Idle dock: pre-select it but don't open a session until the operator presses Load.
+    setSelectedDock("");
+    setBundle(null);
+    setBillingDocInput("");
+    setStoInput("");
+    setObdInput("");
+    setTruckInput("");
+    setDockInputText(d.dock_number);
+    setErrorMsg("");
+    setInfoMsg(`${d.dock_number} is idle. Press Load to start staging on this dock.`);
+    setTimeout(() => document.querySelector<HTMLInputElement>(".context-grid input")?.focus(), 50);
   };
 
   const handlePartInputChange = async (val: string) => {
@@ -658,6 +728,17 @@ export default function App() {
       setEntryMethod("MANUAL_TYPED");
       firstKeyTimeRef.current = null;
       partInputRef.current?.focus();
+
+      // Warn right away if this part is not on the active picklist or now exceeds it.
+      const map = await loadPickMap();
+      const line = map ? map[code] : undefined;
+      if (map && (!line || line.status === "NOT_ON_PICKLIST")) {
+        setWarnMsg(`⚠ ${code} is NOT on the active picklist. Check with the supervisor before loading it.`);
+      } else if (line && line.status === "EXCESS") {
+        setWarnMsg(`⚠ ${code} is now over the picklist qty: ${line.staged_qty} staged vs ${line.required_qty} on picklist (+${line.diff}).`);
+      } else {
+        setWarnMsg("");
+      }
     } catch (err: any) {
       setErrorMsg(err.message);
     }
@@ -842,6 +923,27 @@ export default function App() {
       f === "ALL" ? true : f === "ISSUES" ? l.status !== "MATCH" : f === "NOT_SCANNED" ? l.status === "SHORT" || l.status === "MISSING" : f === "CARRY" ? (l.carry_qty || 0) > 0 : l.status === f
     );
 
+  // Picklist flag for a part on the Staging / Loading screens.
+  const pickFlagOf = (part: string): "NOT_ON_PICKLIST" | "EXCESS" | null => {
+    if (!pickMap) return null;
+    const l = pickMap[part];
+    if (!l || l.status === "NOT_ON_PICKLIST") return "NOT_ON_PICKLIST";
+    if (l.status === "EXCESS") return "EXCESS";
+    return null;
+  };
+
+  const renderPickFlag = (part: string) => {
+    const f = pickFlagOf(part);
+    if (f === "NOT_ON_PICKLIST") return <span className="pk-badge pk-extra" style={{ marginLeft: 6 }}>Not on picklist</span>;
+    if (f === "EXCESS") return <span className="pk-badge pk-excess" style={{ marginLeft: 6 }}>Over picklist +{pickMap?.[part]?.diff}</span>;
+    return null;
+  };
+
+  const pickRowClass = (part: string) => {
+    const f = pickFlagOf(part);
+    return f === "NOT_ON_PICKLIST" ? "extra-row" : f === "EXCESS" ? "excess-row" : "";
+  };
+
   const renderPickTable = (lines: any[], maxHeight = 380) => (
     <div className="table-wrap" style={{ maxHeight }}>
       <table>
@@ -850,7 +952,10 @@ export default function App() {
         </thead>
         <tbody>
           {lines.map((l: any) => (
-            <tr key={l.part_number} className={(l.carry_remaining || 0) > 0 ? "carry-row" : ""}>
+            <tr
+              key={l.part_number}
+              className={l.status === "NOT_ON_PICKLIST" ? "extra-row" : l.status === "EXCESS" ? "excess-row" : (l.carry_remaining || 0) > 0 ? "carry-row" : ""}
+            >
               <td className="mono">
                 {l.part_number}
                 {(l.carry_qty || 0) > 0 && (
@@ -1022,6 +1127,8 @@ export default function App() {
               </div>
 
               {errorMsg && <div className="error-box">{errorMsg}</div>}
+              {infoMsg && !errorMsg && <div className="info-box">{infoMsg}</div>}
+              {warnMsg && <div className="warn-box">{warnMsg}</div>}
 
               {lockIssues && (
                 <div className="modal-backdrop">
@@ -1141,11 +1248,12 @@ export default function App() {
                     </thead>
                     <tbody>
                       {(bundle?.rawLines || []).map((row, idx) => (
-                        <tr key={row.scan_id}>
+                        <tr key={row.scan_id} className={pickRowClass(row.part_number)}>
                           <td>{(bundle?.rawLines.length || 0) - idx}</td>
                           <td className="mono">
                             {row.part_number}
                             {renderMethodBadge(row.entry_method)}
+                            {renderPickFlag(row.part_number)}
                           </td>
                           <td>{row.description}</td>
                           <td className="mono">{row.quantity}</td>
@@ -1208,8 +1316,11 @@ export default function App() {
                     </thead>
                     <tbody>
                       {consolidatedList.map((c) => (
-                        <tr key={c.part_number}>
-                          <td className="mono">{c.part_number}</td>
+                        <tr key={c.part_number} className={pickRowClass(c.part_number)}>
+                          <td className="mono">
+                            {c.part_number}
+                            {renderPickFlag(c.part_number)}
+                          </td>
                           <td>{c.description}</td>
                           <td>{c.scan_count}</td>
                           <td className="mono" style={{ fontSize: 15, color: "#065f46" }}>{c.total_quantity}</td>
@@ -1370,6 +1481,90 @@ export default function App() {
                     </div>
                   </div>
 
+                  <form
+                    className="part-search"
+                    onSubmit={(e) => { e.preventDefault(); runPartSearch(); }}
+                  >
+                    <input
+                      value={partSearch}
+                      onChange={(e) => setPartSearch(e.target.value)}
+                      placeholder="🔍 Scan or type a part number / name: is it on the picklist, was it scanned or loaded, which dock?"
+                    />
+                    <button type="submit" className="btn btn-dark">Search</button>
+                    {partSearchResult && (
+                      <button type="button" className="btn btn-outline" onClick={() => { setPartSearch(""); setPartSearchResult(null); }}>Clear</button>
+                    )}
+                  </form>
+                  {partSearchError && <div className="error-box">{partSearchError}</div>}
+                  {partSearchResult && (
+                    <div className="search-results">
+                      {partSearchResult.results.length === 0 && (
+                        <div style={{ padding: 10, color: "var(--muted)", fontWeight: 700 }}>
+                          No part matches "{partSearch}" in Part Master or the picklist.
+                        </div>
+                      )}
+                      {partSearchResult.results.map((r: any) => {
+                        const remaining = Math.max(0, r.required_qty - r.scanned_qty);
+                        return (
+                          <div key={r.part_number} className={`search-card ${r.on_picklist ? "" : r.scanned_qty > 0 ? "extra-row" : ""}`}>
+                            <div className="search-head">
+                              <div>
+                                <span className="mono" style={{ fontSize: 16 }}>{r.part_number}</span>
+                                <span style={{ marginLeft: 8, color: "var(--slate)" }}>{r.part_name}</span>
+                              </div>
+                              <div style={{ display: "flex", gap: 6 }}>
+                                {r.on_picklist
+                                  ? <span className="pk-badge pk-match">On picklist</span>
+                                  : <span className="pk-badge pk-extra">Not on picklist</span>}
+                                {r.status && PICK_STATUS[r.status] && r.status !== "NOT_ON_PICKLIST" && (
+                                  <span className={`pk-badge ${PICK_STATUS[r.status].cls}`}>{PICK_STATUS[r.status].label}</span>
+                                )}
+                                {r.carry_qty > 0 && (
+                                  <span className="pk-badge pk-carry">Carry-over {r.carry_remaining > 0 ? `${r.carry_remaining} left` : "✓"}</span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="search-stats">
+                              <div><div className="kpi-label">Picklist qty</div><div className="mono">{r.on_picklist ? r.required_qty : "-"}{r.carry_qty > 0 && <span style={{ fontSize: 11, color: "var(--muted)" }}> (incl. {r.carry_qty} carry)</span>}</div></div>
+                              <div><div className="kpi-label">Scanned</div><div className="mono">{r.scanned_qty}</div></div>
+                              <div><div className="kpi-label">Scanning now</div><div className="mono">{r.staging_qty}</div></div>
+                              <div><div className="kpi-label">Staged · Ready</div><div className="mono">{r.ready_qty}</div></div>
+                              <div><div className="kpi-label">Loaded</div><div className="mono">{r.loaded_qty}</div></div>
+                              <div><div className="kpi-label">Still to scan</div><div className="mono" style={{ color: remaining > 0 ? "var(--danger)" : undefined }}>{r.on_picklist ? remaining : "-"}</div></div>
+                            </div>
+                            {r.sessions.length > 0 ? (
+                              <table>
+                                <thead><tr><th>Dock</th><th>Stage</th><th>Qty</th><th>Scans</th><th>Last Scan (IST)</th><th></th></tr></thead>
+                                <tbody>
+                                  {r.sessions.map((x: any) => (
+                                    <tr key={x.session_id}>
+                                      <td className="mono">{x.dock_number}</td>
+                                      <td><span className={`tile-pill st-${x.status}`}>{x.status === "COMPLETED" ? "Loaded" : STATUS_LABELS[x.status] || x.status}</span></td>
+                                      <td className="mono">{x.qty}</td>
+                                      <td>{x.scans}</td>
+                                      <td style={{ fontSize: 12 }}>{formatISTDateTime(x.last_scan)}</td>
+                                      <td>
+                                        {x.status === "COMPLETED" ? (
+                                          <button type="button" className="tile-link" onClick={() => openDockAudit(x.dock_number)}>History</button>
+                                        ) : (
+                                          <button type="button" className="tile-link" onClick={() => openDockProcess({ dock_number: x.dock_number, status: x.status })}>Open dock</button>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            ) : (
+                              <div style={{ fontSize: 12, color: "var(--muted)", fontWeight: 700 }}>
+                                Not scanned on any dock {partSearchResult.picklist ? "since this picklist was uploaded" : "today"}.
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   {(showPickUpload || !active) && (
                     <div className="pick-upload">
                       <div style={{ flex: 1 }}>
@@ -1420,6 +1615,52 @@ export default function App() {
                       {renderPickTable(lines)}
                     </>
                   )}
+                </div>
+              );
+            })()}
+
+            {dashboard?.picklist?.picklist && (() => {
+              const pk = dashboard.picklist;
+              const bad = (pk.lines || []).filter((l: any) => l.status === "NOT_ON_PICKLIST" || l.status === "EXCESS");
+              if (bad.length === 0) return null;
+              const extra = bad.filter((l: any) => l.status === "NOT_ON_PICKLIST");
+              const over = bad.filter((l: any) => l.status === "EXCESS");
+              return (
+                <div className="card extra-panel" style={{ marginBottom: 16 }}>
+                  <div className="pane-header">
+                    <div>
+                      <span className="pane-title">
+                        ⚠ Staged but not on the picklist: {extra.length} part{extra.length === 1 ? "" : "s"}
+                        {over.length > 0 && ` · Over picklist qty: ${over.length} part${over.length === 1 ? "" : "s"}`}
+                      </span>
+                      <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                        These were scanned since the picklist was uploaded. Check them before the truck is loaded.
+                      </div>
+                    </div>
+                    <button className="btn btn-outline" onClick={() => exportPicklistCSV(bad, "not-on-picklist")}>Export CSV</button>
+                  </div>
+                  <div className="table-wrap" style={{ maxHeight: 260 }}>
+                    <table>
+                      <thead>
+                        <tr><th>Part ID</th><th>Part Name</th><th>Issue</th><th>Picklist Qty</th><th>Staged Qty</th><th>Extra Qty</th><th>Staged on Docks</th></tr>
+                      </thead>
+                      <tbody>
+                        {bad.map((l: any) => (
+                          <tr key={l.part_number} className={l.status === "NOT_ON_PICKLIST" ? "extra-row" : "excess-row"}>
+                            <td className="mono">{l.part_number}</td>
+                            <td>{l.part_name}</td>
+                            <td><span className={`pk-badge ${PICK_STATUS[l.status]?.cls}`}>{l.status === "NOT_ON_PICKLIST" ? "Not on picklist" : "Over picklist"}</span></td>
+                            <td className="mono">{l.required_qty}</td>
+                            <td className="mono">{l.staged_qty}</td>
+                            <td className="mono" style={{ color: "var(--danger)" }}>+{l.staged_qty - l.required_qty}</td>
+                            <td style={{ fontSize: 12, fontWeight: 700 }}>
+                              {Object.entries(l.docks || {}).map(([d, q]) => `${d}: ${q}`).join(" · ") || "-"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               );
             })()}
@@ -1505,7 +1746,9 @@ export default function App() {
 
             <div className="dash-grid">
               {(dashboard?.docks || []).map((d: any) => (
-                <div key={d.dock_number} className={`dock-tile tile-${d.status} ${dashboard?.picklist?.dockFlags?.[d.dock_number] ? "tile-flag" : ""}`} onClick={() => openDockAudit(d.dock_number)} title="Open audit history for this dock">
+                <div key={d.dock_number} className={`dock-tile tile-${d.status} ${dashboard?.picklist?.dockFlags?.[d.dock_number] ? "tile-flag" : ""}`} onClick={() => openDockProcess(d)}
+                  title={d.status === "READY_FOR_LOADING" || d.status === "KEPT" ? "Open Loading Gate for this dock" : "Open Staging Bay for this dock"}
+                >
                   <div className="tile-head">
                     <span className="tile-dock">{d.dock_number}</span>
                     <span className={`tile-pill st-${d.status}`}>{STATUS_LABELS[d.status] || d.status}</span>
@@ -1517,6 +1760,16 @@ export default function App() {
                         dashboard.picklist.dockFlags[d.dock_number].notOnPicklist ? `${dashboard.picklist.dockFlags[d.dock_number].notOnPicklist} not on picklist` : "",
                         dashboard.picklist.dockFlags[d.dock_number].excess ? `${dashboard.picklist.dockFlags[d.dock_number].excess} excess` : "",
                       ].filter(Boolean).join(" · ")}
+                      <div className="tile-alert-parts">
+                        {(dashboard.picklist.dockFlags[d.dock_number].parts || []).slice(0, 4).map((x: any) => (
+                          <div key={x.part_number}>
+                            {x.part_number} · {x.qty} {x.status === "NOT_ON_PICKLIST" ? "(not on picklist)" : "(over picklist)"}
+                          </div>
+                        ))}
+                        {(dashboard.picklist.dockFlags[d.dock_number].parts || []).length > 4 && (
+                          <div>+{dashboard.picklist.dockFlags[d.dock_number].parts.length - 4} more</div>
+                        )}
+                      </div>
                       {d.lock_note && <div style={{ fontWeight: 600 }}>Reason: {d.lock_note}</div>}
                     </div>
                   )}
@@ -1539,11 +1792,21 @@ export default function App() {
                       </div>
                     </>
                   )}
+                  <div className="tile-foot">
+                    <span>{d.status === "READY_FOR_LOADING" || d.status === "KEPT" ? "Open Loading Gate >" : d.status === "STAGING" ? "Open Staging Bay >" : "Start staging >"}</span>
+                    <button
+                      type="button"
+                      className="tile-link"
+                      onClick={(e) => { e.stopPropagation(); openDockAudit(d.dock_number); }}
+                    >
+                      History
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 10 }}>
-              Refreshes every 5 seconds. Click a dock to open its audit history (last 7 days).
+              Refreshes every 5 seconds. Click a dock to open its Staging or Loading screen. Use "History" on a tile for its audit history.
             </div>
           </div>
         )}

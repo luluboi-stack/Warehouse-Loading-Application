@@ -566,8 +566,9 @@ def get_picklist_comparison(picklist_id: str = None):
     for ln in lines:
         if ln["status"] in ("NOT_ON_PICKLIST", "EXCESS"):
             for dock in ln["docks"]:
-                f = dock_flags.setdefault(dock, {"notOnPicklist": 0, "excess": 0})
+                f = dock_flags.setdefault(dock, {"notOnPicklist": 0, "excess": 0, "parts": []})
                 f["notOnPicklist" if ln["status"] == "NOT_ON_PICKLIST" else "excess"] += 1
+                f["parts"].append({"part_number": ln["part_number"], "status": ln["status"], "qty": ln["docks"][dock]})
 
     return {
         "picklist": pl,
@@ -589,6 +590,68 @@ def get_picklist_comparison(picklist_id: str = None):
         "lines": lines,
         "dockFlags": dock_flags,
     }
+
+
+def search_picklist_part(q: str):
+    """Find a part (by part number or name) against the active picklist.
+
+    Returns, per matching part: whether it's on the picklist (qty, carry-over, status),
+    and every dock session that scanned it since the picklist was uploaded
+    (or today, if there is no active picklist), with qty and session status.
+    COMPLETED sessions count as loaded.
+    """
+    q = (q or "").strip().upper()
+    if len(q) < 2:
+        raise ValueError("Type at least 2 characters.")
+    comp = get_picklist_comparison()
+    pl = comp["picklist"]
+    since = pl["uploaded_at"] if pl else datetime.now(IST).strftime("%Y-%m-%d")
+    by_part = {ln["part_number"]: ln for ln in comp["lines"]}
+    like = f"%{q}%"
+    with get_db() as conn:
+        pm_rows = conn.execute(
+            """SELECT part_number, description FROM part_master
+               WHERE UPPER(part_number) LIKE ? OR UPPER(description) LIKE ? LIMIT 30""",
+            (like, like),
+        ).fetchall()
+        pl_rows = conn.execute(
+            """SELECT part_number, part_name FROM picklist_lines
+               WHERE picklist_id = ? AND (UPPER(part_number) LIKE ? OR UPPER(COALESCE(part_name, '')) LIKE ?) LIMIT 30""",
+            (pl["picklist_id"] if pl else "", like, like),
+        ).fetchall()
+        names = {r["part_number"]: r["description"] for r in pm_rows}
+        for r in pl_rows:
+            names.setdefault(r["part_number"], r["part_name"] or "")
+        # Exact part numbers first, then picklist parts, then the rest.
+        parts = sorted(names, key=lambda pn: (pn != q, pn not in by_part, pn))[:20]
+        results = []
+        for pn in parts:
+            sess_rows = conn.execute(
+                """SELECT ds.session_id, ds.dock_number, ds.status, ds.created_at, ds.completed_at,
+                          CAST(SUM(sl.quantity) AS INTEGER) AS qty, COUNT(*) AS scans, MAX(sl.scanned_at) AS last_scan
+                   FROM scan_lines sl JOIN dock_sessions ds ON ds.session_id = sl.session_id
+                   WHERE sl.part_number = ? AND sl.scanned_at >= ? AND ds.status != 'VOIDED'
+                   GROUP BY ds.session_id
+                   ORDER BY last_scan DESC""",
+                (pn, since),
+            ).fetchall()
+            sessions = [dict(r) for r in sess_rows]
+            ln = by_part.get(pn)
+            results.append({
+                "part_number": pn,
+                "part_name": names.get(pn) or (ln or {}).get("part_name", ""),
+                "on_picklist": bool(ln and ln["required_qty"] > 0),
+                "required_qty": ln["required_qty"] if ln else 0,
+                "carry_qty": ln.get("carry_qty", 0) if ln else 0,
+                "carry_remaining": ln.get("carry_remaining", 0) if ln else 0,
+                "status": ln["status"] if ln else ("NOT_ON_PICKLIST" if sessions else ("NOT_SCANNED" if pl else None)),
+                "scanned_qty": sum(x["qty"] for x in sessions),
+                "staging_qty": sum(x["qty"] for x in sessions if x["status"] == "STAGING"),
+                "ready_qty": sum(x["qty"] for x in sessions if x["status"] in ("READY_FOR_LOADING", "KEPT")),
+                "loaded_qty": sum(x["qty"] for x in sessions if x["status"] == "COMPLETED"),
+                "sessions": sessions,
+            })
+    return {"picklist": pl, "since": since, "results": results}
 
 
 def get_session_picklist_issues(session_id: str):
@@ -885,6 +948,9 @@ class AtherHandler(BaseHTTPRequestHandler):
 
             if path == "/api/v1/picklist":
                 return self.send_json(200, get_picklist_comparison())
+
+            if path == "/api/v1/picklist/search":
+                return self.send_json(200, search_picklist_part(qs.get("q", [""])[0]))
 
             if path == "/api/v1/picklists":
                 return self.send_json(200, list_picklists())

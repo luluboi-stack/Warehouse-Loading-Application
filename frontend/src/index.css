@@ -154,3 +154,23 @@ td { padding: 9px 10px; border-bottom: 1px solid #f1f5f9; }
 .pk-carry { background: #ede9fe; color: #6d28d9; }
 .carry-row { background: #faf5ff; }
 .carry-done { border-left: 6px solid var(--green); }
+.tile-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; padding-top: 8px; border-top: 1px solid #f1f5f9; font-size: 12px; font-weight: 800; color: var(--green-dark); }
+.tile-link { background: none; border: 1px solid var(--border); border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 700; color: var(--slate); cursor: pointer; }
+.tile-link:hover { background: #f1f5f9; }
+.info-box { background: var(--green-bg); border: 1px solid #86efac; color: #065f46; padding: 10px 14px; border-radius: 8px; font-weight: 700; font-size: 13px; margin-bottom: 14px; }
+.extra-row { background: #fdf2f8; }
+.extra-row td:first-child { box-shadow: inset 4px 0 0 #db2777; }
+.excess-row { background: #fff7ed; }
+.excess-row td:first-child { box-shadow: inset 4px 0 0 #ea580c; }
+.extra-panel { border-color: #f9a8d4; border-left: 6px solid #db2777; }
+.tile-alert-parts { font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; margin-top: 3px; }
+.warn-box { background: #fdf2f8; border: 1.5px solid #f9a8d4; color: #9d174d; padding: 10px 14px; border-radius: 8px; font-weight: 800; font-size: 14px; margin-bottom: 14px; }
+.part-search { display: flex; gap: 8px; margin-bottom: 12px; }
+.part-search input { flex: 1; }
+.search-results { display: grid; gap: 10px; margin-bottom: 14px; }
+.search-card { border: 1.5px solid var(--border); border-radius: 10px; padding: 12px; background: #fff; }
+.search-card.extra-row { background: #fdf2f8; border-color: #f9a8d4; }
+.search-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.search-stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 8px; }
+.search-stats .mono { font-size: 18px; }
+.st-COMPLETED { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
