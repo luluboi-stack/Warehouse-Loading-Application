@@ -71,6 +71,38 @@ function formatISTDateTime(raw?: string | null): string {
   }) + " IST";
 }
 
+type TabKey = "DASHBOARD" | "STAGING" | "LOADING" | "PARTS" | "HISTORY" | "ANALYTICS";
+
+const DOCK_LIST = ["DOCK-40", "DOCK-41", "DOCK-42", "DOCK-44", "DOCK-45", "DOCK-46", "DOCK-47", "DOCK-48"];
+
+const STATUS_LABELS: Record<string, string> = {
+  IDLE: "Idle",
+  STAGING: "Scanning",
+  READY_FOR_LOADING: "Staged · Ready",
+  KEPT: "Loading (Kept)",
+  COMPLETED: "Completed",
+  VOIDED: "Voided",
+};
+
+function todayIST(): string {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+}
+
+function daysAgoIST(days: number): string {
+  return new Date(Date.now() - days * 86400000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+}
+
+function minutesSince(raw?: string | null): string {
+  if (!raw) return "-";
+  const normalized = raw.includes("T") ? raw : raw.replace(" ", "T") + "Z";
+  const d = new Date(normalized);
+  if (isNaN(d.getTime())) return "-";
+  const mins = Math.max(0, Math.floor((Date.now() - d.getTime()) / 60000));
+  if (mins < 60) return `${mins} min`;
+  const h = Math.floor(mins / 60);
+  return `${h}h ${mins % 60}m`;
+}
+
 function renderMethodBadge(method?: string) {
   const m = method || "LEGACY";
   if (m === "BARCODE_SCAN") {
@@ -130,8 +162,65 @@ function extractMaterialAndDescription(rows: any[][]): PartItem[] {
   }));
 }
 
+interface PicklistRow {
+  part_number: string;
+  part_name: string;
+  required_qty: number;
+  pss_qty?: number | null;
+  pss_type?: string;
+  priority?: string;
+}
+
+const PICK_STATUS: Record<string, { label: string; cls: string }> = {
+  MATCH: { label: "✓ Match", cls: "pk-match" },
+  SHORT: { label: "Short", cls: "pk-short" },
+  MISSING: { label: "Missing", cls: "pk-missing" },
+  EXCESS: { label: "Excess", cls: "pk-excess" },
+  NOT_ON_PICKLIST: { label: "Not on picklist", cls: "pk-extra" },
+};
+
+function extractPicklist(rows: any[][]): PicklistRow[] {
+  if (!rows || rows.length === 0) return [];
+  const norm = (c: any) => String(c ?? "").trim().toLowerCase();
+  let headerIdx = -1;
+  let partCol = -1, qtyCol = -1, nameCol = -1, pssQtyCol = -1, pssTypeCol = -1, prioCol = -1;
+  for (let r = 0; r < Math.min(rows.length, 10); r++) {
+    const h = (rows[r] || []).map(norm);
+    const p = h.findIndex((x) => ["part id", "part number", "part_number", "material", "part no", "part"].includes(x));
+    const q = h.findIndex((x) => ["need to be picked", "required qty", "picklist qty", "qty to pick", "quantity", "qty"].includes(x));
+    if (p !== -1 && q !== -1) {
+      headerIdx = r;
+      partCol = p;
+      qtyCol = q;
+      nameCol = h.findIndex((x) => ["part name", "material description", "description"].includes(x));
+      pssQtyCol = h.indexOf("pss qty");
+      pssTypeCol = h.indexOf("pss type");
+      prioCol = h.indexOf("priority");
+      break;
+    }
+  }
+  if (headerIdx === -1) return [];
+  const out: PicklistRow[] = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row) continue;
+    const pn = String(row[partCol] ?? "").trim().toUpperCase();
+    const qty = Number(String(row[qtyCol] ?? "").replace(/,/g, ""));
+    if (!pn || isNaN(qty)) continue;
+    out.push({
+      part_number: pn,
+      part_name: nameCol !== -1 ? String(row[nameCol] ?? "").trim() : "",
+      required_qty: qty,
+      pss_qty: pssQtyCol !== -1 && row[pssQtyCol] !== "" ? Number(row[pssQtyCol]) : null,
+      pss_type: pssTypeCol !== -1 ? String(row[pssTypeCol] ?? "").trim() : "",
+      priority: prioCol !== -1 ? String(row[prioCol] ?? "").trim() : "",
+    });
+  }
+  return out;
+}
+
 export default function App() {
-  const [tab, setTab] = useState<"STAGING" | "LOADING" | "PARTS" | "HISTORY" | "ANALYTICS">("STAGING");
+  const [tab, setTab] = useState<TabKey>("STAGING");
   const [docksOverview, setDocksOverview] = useState<any[]>([]);
   const [selectedDock, setSelectedDock] = useState<string>("");
   const [dockInputText, setDockInputText] = useState<string>("");
@@ -158,7 +247,29 @@ export default function App() {
   const [importFileName, setImportFileName] = useState<string>("");
   const [importMode, setImportMode] = useState<"MERGE" | "REPLACE">("MERGE");
   const [isImporting, setIsImporting] = useState<boolean>(false);
-  const [historyRows, setHistoryRows] = useState<any[]>([]);
+  const [dashboard, setDashboard] = useState<any>(null);
+  const [pickPreview, setPickPreview] = useState<PicklistRow[]>([]);
+  const [pickFileName, setPickFileName] = useState<string>("");
+  const [pickError, setPickError] = useState<string>("");
+  const [pickUploading, setPickUploading] = useState<boolean>(false);
+  const [pickFilter, setPickFilter] = useState<string>("ALL");
+  const [showPickUpload, setShowPickUpload] = useState<boolean>(false);
+  const [auditView, setAuditView] = useState<"SESSIONS" | "PICKLISTS">("SESSIONS");
+  const [picklistHistory, setPicklistHistory] = useState<any[]>([]);
+  const [expandedPicklistId, setExpandedPicklistId] = useState<string | null>(null);
+  const [expandedPicklist, setExpandedPicklist] = useState<any>(null);
+  const [histPickFilter, setHistPickFilter] = useState<string>("NOT_SCANNED");
+  const [lockIssues, setLockIssues] = useState<any[] | null>(null);
+  const [lockReason, setLockReason] = useState<string>("");
+  const [auditDock, setAuditDock] = useState<string>("ALL");
+  const [auditFrom, setAuditFrom] = useState<string>(todayIST());
+  const [auditTo, setAuditTo] = useState<string>(todayIST());
+  const [auditStatus, setAuditStatus] = useState<string>("ALL");
+  const [auditQuery, setAuditQuery] = useState<string>("");
+  const [auditPage, setAuditPage] = useState<number>(1);
+  const [auditData, setAuditData] = useState<{ total: number; page: number; pageSize: number; rows: any[] } | null>(null);
+  const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
+  const [expandedDetail, setExpandedDetail] = useState<any>(null);
   const [analyticsData, setAnalyticsData] = useState<any>(null);
 
   const partInputRef = useRef<HTMLInputElement>(null);
@@ -186,10 +297,176 @@ export default function App() {
     } catch {}
   };
 
-  const loadHistory = async () => {
+  const buildAuditParams = (overrides: Record<string, string> = {}) => {
+    const params = new URLSearchParams({
+      dock: auditDock,
+      from: auditFrom,
+      to: auditTo,
+      status: auditStatus,
+      q: auditQuery.trim(),
+      ...overrides,
+    });
+    return params;
+  };
+
+  const loadAudit = async (page = 1, overrides: Record<string, string> = {}) => {
+    setErrorMsg("");
     try {
-      const res = await fetch(`${API}/history`);
-      if (res.ok) setHistoryRows(await res.json());
+      const params = buildAuditParams({ page: String(page), pageSize: "50", ...overrides });
+      const res = await fetch(`${API}/audit/sessions?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to load audit history");
+      setAuditData(data);
+      setAuditPage(page);
+      setExpandedSessionId(null);
+      setExpandedDetail(null);
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    }
+  };
+
+  const toggleSessionDetail = async (sessionId: string) => {
+    if (expandedSessionId === sessionId) {
+      setExpandedSessionId(null);
+      setExpandedDetail(null);
+      return;
+    }
+    setExpandedSessionId(sessionId);
+    setExpandedDetail(null);
+    try {
+      const res = await fetch(`${API}/sessions/${sessionId}`);
+      if (res.ok) setExpandedDetail(await res.json());
+    } catch {}
+  };
+
+  const exportAuditCSV = () => {
+    const params = buildAuditParams();
+    window.location.href = `${API}/audit/export?${params.toString()}`;
+  };
+
+  const openDockAudit = (dock: string) => {
+    const from = daysAgoIST(6);
+    const to = todayIST();
+    setAuditDock(dock);
+    setAuditFrom(from);
+    setAuditTo(to);
+    setAuditStatus("ALL");
+    setAuditQuery("");
+    setTab("HISTORY");
+    loadAudit(1, { dock, from, to, status: "ALL", q: "" });
+  };
+
+  const handlePicklistFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    setPickError("");
+    setPickPreview([]);
+    if (!file) return;
+    setPickFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      try {
+        const data = new Uint8Array(evt.target?.result as ArrayBuffer);
+        const wb = XLSX.read(data, { type: "array" });
+        const sheet = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: "" });
+        const parsed = extractPicklist(rows);
+        if (parsed.length === 0) setPickError("Couldn't find 'Part ID' and 'Need to be Picked' columns in this file.");
+        setPickPreview(parsed);
+      } catch {
+        setPickError("Couldn't read this file. Use .xlsx, .xls or .csv.");
+      }
+    };
+    reader.readAsArrayBuffer(file);
+    e.target.value = "";
+  };
+
+  const uploadPicklist = async () => {
+    if (pickPreview.length === 0) return;
+    const sm = dashboard?.picklist?.summary;
+    const notDone = sm ? sm.short + sm.missing : 0;
+    if (
+      dashboard?.picklist?.picklist &&
+      !window.confirm(
+        `This closes the current picklist and starts counting the new one from now.` +
+          (notDone ? `\n\n${notDone} part(s) on the current picklist are not fully scanned. Their remaining qty will be carried over to the new picklist and tagged "Carry-over".` : "") +
+          `\n\nContinue?`
+      )
+    ) return;
+    setPickUploading(true);
+    setPickError("");
+    try {
+      const res = await fetch(`${API}/picklist/upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileName: pickFileName, lines: pickPreview }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Upload failed");
+      setPickPreview([]);
+      setPickFileName("");
+      setShowPickUpload(false);
+      loadDashboard();
+    } catch (err: any) {
+      setPickError(err.message);
+    } finally {
+      setPickUploading(false);
+    }
+  };
+
+  const closePicklist = async () => {
+    if (!window.confirm("Close this picklist? The dashboard will ask for the next picklist.")) return;
+    await fetch(`${API}/picklist/close`, { method: "POST" });
+    loadDashboard();
+  };
+
+  const exportPicklistCSV = (lines: any[] = dashboard?.picklist?.lines || [], name = "picklist-vs-staged") => {
+    const header = ["Part ID", "Part Name", "Picklist Qty", "Staged Qty", "Difference", "Status", "Docks"];
+    const esc = (v: any) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = lines.map((l: any) => [
+      l.part_number,
+      esc(l.part_name),
+      l.required_qty,
+      l.staged_qty,
+      l.diff,
+      PICK_STATUS[l.status]?.label.replace("✓ ", "") || l.status,
+      esc(Object.entries(l.docks || {}).map(([d, q]) => `${d}:${q}`).join(" ")),
+    ]);
+    const csv = [header.join(","), ...rows.map((r: any[]) => r.join(","))].join("\n");
+    const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${name}-${todayIST()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const loadPicklistHistory = async () => {
+    try {
+      const res = await fetch(`${API}/picklists`);
+      if (res.ok) setPicklistHistory(await res.json());
+    } catch {}
+  };
+
+  const togglePicklistDetail = async (id: string) => {
+    if (expandedPicklistId === id) {
+      setExpandedPicklistId(null);
+      setExpandedPicklist(null);
+      return;
+    }
+    setExpandedPicklistId(id);
+    setExpandedPicklist(null);
+    setHistPickFilter("NOT_SCANNED");
+    try {
+      const res = await fetch(`${API}/picklists/${id}`);
+      if (res.ok) setExpandedPicklist(await res.json());
+    } catch {}
+  };
+
+  const loadDashboard = async () => {
+    try {
+      const res = await fetch(`${API}/dashboard`);
+      if (res.ok) setDashboard(await res.json());
     } catch {}
   };
 
@@ -204,6 +481,13 @@ export default function App() {
     loadOverview();
     loadPartsList();
   }, []);
+
+  useEffect(() => {
+    if (tab !== "DASHBOARD") return;
+    loadDashboard();
+    const timer = setInterval(loadDashboard, 5000);
+    return () => clearInterval(timer);
+  }, [tab]);
 
   useEffect(() => {
     const timer = setInterval(async () => {
@@ -385,7 +669,7 @@ export default function App() {
     if (res.ok) setBundle(await res.json());
   };
 
-  const handleLockStaging = async () => {
+  const handleLockStaging = async (mismatchReason = "") => {
     if (!bundle?.session) return;
     setErrorMsg("");
     try {
@@ -398,9 +682,19 @@ export default function App() {
           obdNumber: obdInput,
         }),
       });
-      const res = await fetch(`${API}/sessions/${bundle.session.session_id}/lock`, { method: "PATCH" });
+      const res = await fetch(`${API}/sessions/${bundle.session.session_id}/lock`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mismatchReason }),
+      });
       const data = await res.json();
+      if (res.status === 409 && data.picklistIssues) {
+        setLockIssues(data.picklistIssues);
+        return;
+      }
       if (!res.ok) throw new Error(data.error);
+      setLockIssues(null);
+      setLockReason("");
       setBundle(data);
       loadOverview();
     } catch (err: any) {
@@ -429,11 +723,37 @@ export default function App() {
 
   const handleFinalizeLoading = async (action: "COMPLETE" | "KEEP" | "VOID") => {
     if (!bundle?.session) return;
+    setErrorMsg("");
+    if (action === "COMPLETE") {
+      const missing = [
+        ["Billing Doc #", billingDocInput],
+        ["STO #", stoInput],
+        ["OBD #", obdInput],
+        ["Truck #", truckInput],
+      ]
+        .filter(([, v]) => !String(v).trim())
+        .map(([label]) => label);
+      if (missing.length > 0) {
+        setErrorMsg(`Fill all mandatory fields before completing: ${missing.join(", ")}.`);
+        return;
+      }
+    }
     const res = await fetch(`${API}/sessions/${bundle.session.session_id}/finalize`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, truckNumber: truckInput }),
+      body: JSON.stringify({
+        action,
+        billingDocNumber: billingDocInput,
+        stoNumber: stoInput,
+        obdNumber: obdInput,
+        truckNumber: truckInput,
+      }),
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setErrorMsg(data.error || "Failed to update loading status");
+      return;
+    }
     if (res.ok) {
       const updated = await res.json();
       setBundle(updated);
@@ -517,10 +837,70 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const filterPickLines = (lines: any[], f: string) =>
+    (lines || []).filter((l: any) =>
+      f === "ALL" ? true : f === "ISSUES" ? l.status !== "MATCH" : f === "NOT_SCANNED" ? l.status === "SHORT" || l.status === "MISSING" : f === "CARRY" ? (l.carry_qty || 0) > 0 : l.status === f
+    );
+
+  const renderPickTable = (lines: any[], maxHeight = 380) => (
+    <div className="table-wrap" style={{ maxHeight }}>
+      <table>
+        <thead>
+          <tr><th>Part ID</th><th>Part Name</th><th>Picklist Qty</th><th>Staged Qty</th><th>Diff</th><th>Status</th><th>Staged on Docks</th></tr>
+        </thead>
+        <tbody>
+          {lines.map((l: any) => (
+            <tr key={l.part_number} className={(l.carry_remaining || 0) > 0 ? "carry-row" : ""}>
+              <td className="mono">
+                {l.part_number}
+                {(l.carry_qty || 0) > 0 && (
+                  <span
+                    className={`pk-badge ${(l.carry_remaining || 0) > 0 ? "pk-carry" : "pk-match"}`}
+                    style={{ marginLeft: 6 }}
+                    title={`Carried over from ${l.carry_from || "previous picklist"}`}
+                  >
+                    {(l.carry_remaining || 0) > 0 ? `Carry-over ${l.carry_remaining} left` : "Carry-over ✓"}
+                  </span>
+                )}
+              </td>
+              <td>{l.part_name}</td>
+              <td className="mono">
+                {(l.carry_qty || 0) > 0 ? (
+                  <>
+                    {l.required_qty}
+                    <div style={{ fontSize: 11, color: "var(--muted)", fontWeight: 600 }}>
+                      {l.new_qty} new + {l.carry_qty} carry-over
+                    </div>
+                  </>
+                ) : (
+                  l.required_qty
+                )}
+              </td>
+              <td className="mono">{l.staged_qty}</td>
+              <td className="mono" style={{ color: l.diff < 0 ? "var(--danger)" : l.diff > 0 ? "var(--amber)" : "inherit" }}>
+                {l.diff > 0 ? `+${l.diff}` : l.diff}
+              </td>
+              <td><span className={`pk-badge ${PICK_STATUS[l.status]?.cls}`}>{PICK_STATUS[l.status]?.label}</span></td>
+              <td style={{ fontSize: 12 }}>
+                {Object.entries(l.docks || {}).map(([d, q]) => `${String(d).replace("DOCK-", "")}: ${q}`).join(" · ") || "-"}
+              </td>
+            </tr>
+          ))}
+          {lines.length === 0 && (
+            <tr><td colSpan={7} style={{ textAlign: "center", padding: 20, color: "var(--muted)" }}>Nothing in this filter.</td></tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+
   const session = bundle?.session;
   const consolidatedList = bundle?.consolidated || [];
   const isStagingEditable = tab === "STAGING" && session?.status === "STAGING";
   const isTruckEditable = tab === "LOADING" && Boolean(session) && session?.status !== "STAGING";
+  const isHeaderEditable = isStagingEditable || isTruckEditable;
+  const headerPlaceholder = (text: string) => (isHeaderEditable ? text : session ? "Locked" : "Select a dock");
+  const req = isTruckEditable ? <span style={{ color: "var(--danger)" }}> *</span> : null;
 
   return (
     <div>
@@ -530,6 +910,9 @@ export default function App() {
           <span>ATHER DOCK & LOADING OPERATIONS</span>
         </div>
         <div className="nav-tabs">
+          <button className={`nav-btn ${tab === "DASHBOARD" ? "active" : ""}`} onClick={() => setTab("DASHBOARD")}>
+            Dashboard
+          </button>
           <button className={`nav-btn ${tab === "STAGING" ? "active" : ""}`} onClick={() => setTab("STAGING")}>
             1. Staging Bay
           </button>
@@ -539,7 +922,7 @@ export default function App() {
           <button className={`nav-btn ${tab === "PARTS" ? "active" : ""}`} onClick={() => { setTab("PARTS"); loadPartsList(); }}>
             Part Master Import
           </button>
-          <button className={`nav-btn ${tab === "HISTORY" ? "active" : ""}`} onClick={() => { setTab("HISTORY"); loadHistory(); }}>
+          <button className={`nav-btn ${tab === "HISTORY" ? "active" : ""}`} onClick={() => { setTab("HISTORY"); loadAudit(1); }}>
             Audit History
           </button>
           <button className={`nav-btn ${tab === "ANALYTICS" ? "active" : ""}`} onClick={() => { setTab("ANALYTICS"); loadAnalytics(); }}>
@@ -586,46 +969,46 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label>Billing Document # (Staging Only)</label>
+                  <label>Billing Document #{req}</label>
                   <input
                     ref={billingInputRef}
                     value={billingDocInput}
-                    disabled={!isStagingEditable}
+                    disabled={!isHeaderEditable}
                     onChange={(e) => setBillingDocInput(e.target.value)}
                     onBlur={() => handleSaveMetadata("billing")}
                     onKeyDown={(e) => e.key === "Enter" && handleSaveMetadata("billing")}
-                    placeholder={isStagingEditable ? "Enter Billing Doc #" : "Locked after staging"}
+                    placeholder={headerPlaceholder("Enter Billing Doc #")}
                   />
                 </div>
 
                 <div>
-                  <label>STO Number (Staging Only)</label>
+                  <label>STO Number{req}</label>
                   <input
                     ref={stoInputRef}
                     value={stoInput}
-                    disabled={!isStagingEditable}
+                    disabled={!isHeaderEditable}
                     onChange={(e) => setStoInput(e.target.value)}
                     onBlur={() => handleSaveMetadata("sto")}
                     onKeyDown={(e) => e.key === "Enter" && handleSaveMetadata("sto")}
-                    placeholder={isStagingEditable ? "Enter STO #" : "Locked after staging"}
+                    placeholder={headerPlaceholder("Enter STO #")}
                   />
                 </div>
 
                 <div>
-                  <label>SAP OBD Number (Staging Only)</label>
+                  <label>SAP OBD Number{req}</label>
                   <input
                     ref={obdInputRef}
                     value={obdInput}
-                    disabled={!isStagingEditable}
+                    disabled={!isHeaderEditable}
                     onChange={(e) => setObdInput(e.target.value)}
                     onBlur={() => handleSaveMetadata("obd")}
                     onKeyDown={(e) => e.key === "Enter" && handleSaveMetadata("obd")}
-                    placeholder={isStagingEditable ? "Enter SAP OBD #" : "Locked after staging"}
+                    placeholder={headerPlaceholder("Enter SAP OBD #")}
                   />
                 </div>
 
                 <div>
-                  <label>Truck Number (Loading Gate Only)</label>
+                  <label>Truck Number (Loading Gate){req}</label>
                   <input
                     ref={truckInputRef}
                     value={truckInput}
@@ -639,6 +1022,46 @@ export default function App() {
               </div>
 
               {errorMsg && <div className="error-box">{errorMsg}</div>}
+
+              {lockIssues && (
+                <div className="modal-backdrop">
+                  <div className="modal">
+                    <h3 style={{ marginTop: 0, color: "var(--danger)" }}>⚠ {selectedDock} doesn't match the picklist</h3>
+                    <p style={{ fontSize: 13, color: "var(--slate)" }}>
+                      These parts on this dock are not on the picklist, or take the total staged quantity above it. Enter a reason to lock anyway. The dock is flagged on the Dashboard and an alert is sent to Google Chat if it's set up.
+                    </p>
+                    <div className="table-wrap" style={{ maxHeight: 260 }}>
+                      <table>
+                        <thead><tr><th>Part ID</th><th>Part Name</th><th>Picklist</th><th>Staged (all docks)</th><th>Issue</th></tr></thead>
+                        <tbody>
+                          {lockIssues.map((i: any) => (
+                            <tr key={i.part_number}>
+                              <td className="mono">{i.part_number}</td>
+                              <td>{i.part_name}</td>
+                              <td className="mono">{i.required_qty}</td>
+                              <td className="mono">{i.staged_qty}</td>
+                              <td><span className={`pk-badge ${PICK_STATUS[i.status]?.cls}`}>{i.status === "EXCESS" ? `Excess +${i.diff}` : "Not on picklist"}</span></td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <label style={{ marginTop: 12 }}>Reason (required)</label>
+                    <textarea
+                      rows={2}
+                      value={lockReason}
+                      onChange={(e) => setLockReason(e.target.value)}
+                      style={{ width: "100%", padding: 10, borderRadius: 8, border: "1.5px solid var(--border)", fontSize: 14 }}
+                      placeholder="e.g. Extra qty requested by supervisor"
+                      autoFocus
+                    />
+                    <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
+                      <button className="btn btn-outline" onClick={() => { setLockIssues(null); setLockReason(""); }}>Cancel</button>
+                      <button className="btn btn-danger" disabled={!lockReason.trim()} onClick={() => handleLockStaging(lockReason.trim())}>Lock anyway</button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {tab === "STAGING" && (
                 <form className="scan-bar" onSubmit={handleAddScan}>
@@ -691,7 +1114,7 @@ export default function App() {
                     type="button"
                     className="btn btn-dark"
                     disabled={!isStagingEditable || (bundle?.rawLines.length || 0) === 0}
-                    onClick={handleLockStaging}
+                    onClick={() => handleLockStaging()}
                   >
                     Lock & Ready for Loading
                   </button>
@@ -911,39 +1334,465 @@ export default function App() {
           </div>
         )}
 
+        {tab === "DASHBOARD" && (
+          <div>
+            <div className="dash-summary">
+              <div className="dash-kpi st-STAGING"><div className="kpi-label">Scanning</div><div className="kpi-value">{dashboard?.summary?.scanning ?? 0}</div></div>
+              <div className="dash-kpi st-READY_FOR_LOADING"><div className="kpi-label">Staged · Ready</div><div className="kpi-value">{dashboard?.summary?.ready ?? 0}</div></div>
+              <div className="dash-kpi st-KEPT"><div className="kpi-label">Loading (Kept)</div><div className="kpi-value">{dashboard?.summary?.kept ?? 0}</div></div>
+              <div className="dash-kpi st-IDLE"><div className="kpi-label">Idle Docks</div><div className="kpi-value">{dashboard?.summary?.idle ?? 0}</div></div>
+              <div className="dash-kpi"><div className="kpi-label">Loads Completed Today</div><div className="kpi-value">{dashboard?.summary?.completedToday ?? 0}</div></div>
+              <div className="dash-kpi"><div className="kpi-label">Units Completed Today</div><div className="kpi-value">{dashboard?.summary?.unitsCompletedToday ?? 0}</div></div>
+            </div>
+
+            {(() => {
+              const pk = dashboard?.picklist;
+              const active = pk?.picklist;
+              const sm = pk?.summary;
+              const lines = filterPickLines(pk?.lines || [], pickFilter);
+              return (
+                <div className="card" style={{ marginBottom: 16 }}>
+                  <div className="pane-header">
+                    <div>
+                      <span className="pane-title">Picklist vs Staged (all docks)</span>
+                      <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                        {active
+                          ? <>Active: <b>{active.file_name || "picklist"}</b> · uploaded {formatISTDateTime(active.uploaded_at)} · counting scans since upload</>
+                          : "No active picklist. Upload one to compare against what's staged."}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      {active && <button className="btn btn-outline" onClick={() => exportPicklistCSV()}>Export CSV</button>}
+                      {active && <button className="btn btn-outline" onClick={closePicklist}>Close picklist</button>}
+                      <button className="btn btn-dark" onClick={() => setShowPickUpload((v) => !v)}>
+                        {active ? "Upload next picklist" : "Upload picklist"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {(showPickUpload || !active) && (
+                    <div className="pick-upload">
+                      <div style={{ flex: 1 }}>
+                        <label>Picklist file (.xlsx / .xls / .csv) with "Part ID" and "Need to be Picked" columns</label>
+                        <input type="file" accept=".xlsx,.xls,.csv" onChange={handlePicklistFile} style={{ padding: "8px 10px", height: "auto" }} />
+                        {pickPreview.length > 0 && (
+                          <div style={{ fontSize: 12, color: "var(--green-dark)", fontWeight: 700, marginTop: 6 }}>
+                            {pickFileName}: {pickPreview.length} parts, {pickPreview.reduce((s, r) => s + r.required_qty, 0)} units to pick
+                          </div>
+                        )}
+                        {pickError && <div className="error-box" style={{ marginTop: 8, marginBottom: 0 }}>{pickError}</div>}
+                      </div>
+                      <button className="btn btn-green" disabled={pickPreview.length === 0 || pickUploading} onClick={uploadPicklist}>
+                        {pickUploading ? "Uploading..." : `Upload ${pickPreview.length || ""} parts`}
+                      </button>
+                    </div>
+                  )}
+
+                  {active && sm && sm.short + sm.missing === 0 && (
+                    <div className="pick-done">
+                      ✓ Every part on this picklist has been staged
+                      {sm.excess + sm.notOnPicklist > 0 ? ` (with ${sm.excess + sm.notOnPicklist} excess / extra part${sm.excess + sm.notOnPicklist > 1 ? "s" : ""})` : ""}.
+                      {" "}Once loading is finished, click <b>Upload next picklist</b>.
+                    </div>
+                  )}
+
+                  {active && sm && (
+                    <>
+                      <div className="pick-summary">
+                        <div className="pick-progress">
+                          <div className="kpi-label">Picked vs picklist</div>
+                          <div className="kpi-value">{sm.progressPct}%</div>
+                          <div className="bar"><div style={{ width: `${Math.min(100, sm.progressPct)}%` }} /></div>
+                        </div>
+                        {[
+                          ["ALL", `All (${sm.parts + sm.notOnPicklist})`],
+                          ["ISSUES", `Issues (${sm.short + sm.missing + sm.excess + sm.notOnPicklist})`],
+                          ["MATCH", `✓ Match (${sm.match})`],
+                          ["SHORT", `Short (${sm.short})`],
+                          ["MISSING", `Missing (${sm.missing})`],
+                          ["EXCESS", `Excess (${sm.excess})`],
+                          ["NOT_ON_PICKLIST", `Not on picklist (${sm.notOnPicklist})`],
+                          ...(sm.carryParts ? [["CARRY", `Carry-over (${sm.carryOpenParts} of ${sm.carryParts} open)`]] : []),
+                        ].map(([k, label]) => (
+                          <button key={k} className={`chip ${pickFilter === k ? "active" : ""}`} onClick={() => setPickFilter(k)}>{label}</button>
+                        ))}
+                      </div>
+                      {renderPickTable(lines)}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+
+            {dashboard?.picklist?.summary?.carryParts > 0 && (() => {
+              const pk = dashboard.picklist;
+              const sm = pk.summary;
+              const open = (pk.lines || []).filter((l: any) => (l.carry_remaining || 0) > 0);
+              const from = (pk.lines || []).find((l: any) => l.carry_from)?.carry_from || "previous picklist";
+              return (
+                <div className={`card ${open.length ? "prev-pick-warn" : "carry-done"}`} style={{ marginBottom: 16 }}>
+                  <div className="pane-header">
+                    <div>
+                      <span className="pane-title">
+                        {open.length
+                          ? `⚠ Carry-over from previous picklist: ${open.length} of ${sm.carryParts} parts still to scan (${sm.carryOpenQty} units)`
+                          : `✓ All ${sm.carryParts} carry-over parts from the previous picklist are scanned`}
+                      </span>
+                      <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                        Missed on {from}, added to the current picklist. Scans on these parts clear the carry-over first.
+                      </div>
+                    </div>
+                    {open.length > 0 && (
+                      <button className="btn btn-outline" onClick={() => exportPicklistCSV(open, "carry-over-open")}>Export CSV</button>
+                    )}
+                  </div>
+                  {open.length > 0 && (
+                    <div className="table-wrap" style={{ maxHeight: 260 }}>
+                      <table>
+                        <thead>
+                          <tr><th>Part ID</th><th>Part Name</th><th>Carried Over</th><th>Scanned So Far</th><th>Still to Scan</th><th>Also on New Picklist</th><th>Staged on Docks</th></tr>
+                        </thead>
+                        <tbody>
+                          {open.map((l: any) => (
+                            <tr key={l.part_number}>
+                              <td className="mono">{l.part_number}</td>
+                              <td>{l.part_name}</td>
+                              <td className="mono">{l.carry_qty}</td>
+                              <td className="mono">{l.carry_cleared}</td>
+                              <td className="mono" style={{ color: "var(--danger)" }}>{l.carry_remaining}</td>
+                              <td className="mono">{l.new_qty > 0 ? `Yes, +${l.new_qty}` : "No"}</td>
+                              <td style={{ fontSize: 12 }}>
+                                {Object.entries(l.docks || {}).map(([d, q]) => `${String(d).replace("DOCK-", "")}: ${q}`).join(" · ") || "-"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {dashboard?.previousPicklist && !dashboard.previousPicklist.carriedForward && (() => {
+              const prev = dashboard.previousPicklist;
+              const un = prev.unscanned || [];
+              return (
+                <div className={`card ${un.length ? "prev-pick-warn" : ""}`} style={{ marginBottom: 16 }}>
+                  <div className="pane-header">
+                    <div>
+                      <span className="pane-title">
+                        {un.length ? `⚠ Not scanned from previous picklist (${un.length} part${un.length > 1 ? "s" : ""})` : "✓ Previous picklist fully scanned"}
+                      </span>
+                      {un.length > 0 && (
+                        <div style={{ fontSize: 12, color: "var(--danger)", fontWeight: 700, marginTop: 2 }}>
+                          These will be carried over automatically when the next picklist is uploaded.
+                        </div>
+                      )}
+                      <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                        {prev.picklist?.file_name || "picklist"} · uploaded {formatISTDateTime(prev.picklist?.uploaded_at)} · closed {formatISTDateTime(prev.picklist?.closed_at)} · {prev.summary?.progressPct}% picked
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      {un.length > 0 && <button className="btn btn-outline" onClick={() => exportPicklistCSV(un, "not-scanned-previous-picklist")}>Export CSV</button>}
+                      <button className="btn btn-outline" onClick={() => { setTab("HISTORY"); setAuditView("PICKLISTS"); loadPicklistHistory(); }}>All picklists</button>
+                    </div>
+                  </div>
+                  {un.length > 0 && renderPickTable(un, 260)}
+                </div>
+              );
+            })()}
+
+            <div className="dash-grid">
+              {(dashboard?.docks || []).map((d: any) => (
+                <div key={d.dock_number} className={`dock-tile tile-${d.status} ${dashboard?.picklist?.dockFlags?.[d.dock_number] ? "tile-flag" : ""}`} onClick={() => openDockAudit(d.dock_number)} title="Open audit history for this dock">
+                  <div className="tile-head">
+                    <span className="tile-dock">{d.dock_number}</span>
+                    <span className={`tile-pill st-${d.status}`}>{STATUS_LABELS[d.status] || d.status}</span>
+                  </div>
+                  {dashboard?.picklist?.dockFlags?.[d.dock_number] && (
+                    <div className="tile-alert">
+                      ⚠ Picklist:{" "}
+                      {[
+                        dashboard.picklist.dockFlags[d.dock_number].notOnPicklist ? `${dashboard.picklist.dockFlags[d.dock_number].notOnPicklist} not on picklist` : "",
+                        dashboard.picklist.dockFlags[d.dock_number].excess ? `${dashboard.picklist.dockFlags[d.dock_number].excess} excess` : "",
+                      ].filter(Boolean).join(" · ")}
+                      {d.lock_note && <div style={{ fontWeight: 600 }}>Reason: {d.lock_note}</div>}
+                    </div>
+                  )}
+                  {d.status === "IDLE" ? (
+                    <div className="tile-empty">No active load</div>
+                  ) : (
+                    <>
+                      <div className="tile-stats">
+                        <div><div className="kpi-label">Lines</div><div className="mono">{d.line_count}</div></div>
+                        <div><div className="kpi-label">Parts</div><div className="mono">{d.part_count}</div></div>
+                        <div><div className="kpi-label">Units</div><div className="mono">{d.total_qty}</div></div>
+                      </div>
+                      <div className="tile-meta">
+                        <div>Opened {formatISTTime(d.created_at)} · {minutesSince(d.created_at)} ago</div>
+                        {d.locked_at && <div>Locked {formatISTTime(d.locked_at)} · {minutesSince(d.locked_at)} ago</div>}
+                        <div>Last scan {d.last_scan_at ? formatISTTime(d.last_scan_at) : "-"}</div>
+                        {(d.obd_number || d.truck_number) && (
+                          <div className="mono">OBD {d.obd_number || "-"} · Truck {d.truck_number || "-"}</div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 10 }}>
+              Refreshes every 5 seconds. Click a dock to open its audit history (last 7 days).
+            </div>
+          </div>
+        )}
+
         {tab === "HISTORY" && (
+          <div className="audit-switch">
+            <button className={`chip ${auditView === "SESSIONS" ? "active" : ""}`} onClick={() => setAuditView("SESSIONS")}>Dock sessions</button>
+            <button className={`chip ${auditView === "PICKLISTS" ? "active" : ""}`} onClick={() => { setAuditView("PICKLISTS"); loadPicklistHistory(); }}>Picklists</button>
+          </div>
+        )}
+
+        {tab === "HISTORY" && auditView === "PICKLISTS" && (
           <div className="card">
-            <h3 style={{ marginTop: 0 }}>Completed & Voided Dock Shipments</h3>
-            <div className="table-wrap">
+            <div className="pane-header">
+              <h3 style={{ margin: 0 }}>Picklist History</h3>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>Click a picklist to see which parts were not scanned</span>
+            </div>
+            <div className="table-wrap" style={{ maxHeight: 700 }}>
               <table>
                 <thead>
                   <tr>
+                    <th></th><th>File</th><th>Status</th><th>Uploaded (IST)</th><th>Closed (IST)</th><th>Parts</th>
+                    <th>Picked %</th><th>✓ Match</th><th>Short</th><th>Missing</th><th>Excess</th><th>Not on picklist</th><th>Carry-over</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {picklistHistory.map((p) => (
+                    <React.Fragment key={p.picklist_id}>
+                      <tr className="audit-row" onClick={() => togglePicklistDetail(p.picklist_id)}>
+                        <td>{expandedPicklistId === p.picklist_id ? "▾" : "▸"}</td>
+                        <td>{p.file_name || "-"}</td>
+                        <td>{p.status === "ACTIVE" ? <span className="pk-badge pk-match">Active</span> : "Closed"}</td>
+                        <td style={{ fontSize: 12 }}>{formatISTDateTime(p.uploaded_at)}</td>
+                        <td style={{ fontSize: 12 }}>{formatISTDateTime(p.closed_at)}</td>
+                        <td className="mono">{p.parts}</td>
+                        <td className="mono">{p.summary ? `${p.summary.progressPct}%` : "-"}</td>
+                        <td className="mono">{p.summary?.match ?? "-"}</td>
+                        <td className="mono" style={{ color: p.summary?.short ? "var(--amber)" : undefined }}>{p.summary?.short ?? "-"}</td>
+                        <td className="mono" style={{ color: p.summary?.missing ? "var(--danger)" : undefined }}>{p.summary?.missing ?? "-"}</td>
+                        <td className="mono">{p.summary?.excess ?? "-"}</td>
+                        <td className="mono">{p.summary?.notOnPicklist ?? "-"}</td>
+                        <td style={{ fontSize: 12 }}>
+                          {p.summary?.carryParts
+                            ? <span className={`pk-badge ${p.summary.carryOpenParts ? "pk-carry" : "pk-match"}`}>{p.summary.carryOpenParts ? `${p.summary.carryOpenParts} of ${p.summary.carryParts} open` : `${p.summary.carryParts} cleared`}</span>
+                            : "-"}
+                          {p.carried_to && <div style={{ color: "var(--muted)", marginTop: 2 }}>Missed parts carried forward</div>}
+                        </td>
+                      </tr>
+                      {expandedPicklistId === p.picklist_id && (
+                        <tr>
+                          <td colSpan={13} style={{ background: "#f8fafc" }}>
+                            {!expandedPicklist ? (
+                              <div style={{ padding: 10, color: "var(--muted)" }}>Loading…</div>
+                            ) : (
+                              <>
+                                <div className="pick-summary" style={{ marginTop: 6 }}>
+                                  {[
+                                    ["NOT_SCANNED", `Not scanned (${filterPickLines(expandedPicklist.lines, "NOT_SCANNED").length})`],
+                                    ["ISSUES", `All issues (${filterPickLines(expandedPicklist.lines, "ISSUES").length})`],
+                                    ["ALL", `All (${expandedPicklist.lines.length})`],
+                                    ...(filterPickLines(expandedPicklist.lines, "CARRY").length ? [["CARRY", `Carry-over (${filterPickLines(expandedPicklist.lines, "CARRY").length})`]] : []),
+                                  ].map(([k, label]) => (
+                                    <button key={k} className={`chip ${histPickFilter === k ? "active" : ""}`} onClick={() => setHistPickFilter(k)}>{label}</button>
+                                  ))}
+                                  <button
+                                    className="btn btn-outline"
+                                    style={{ height: 30, marginLeft: "auto" }}
+                                    onClick={() => exportPicklistCSV(filterPickLines(expandedPicklist.lines, histPickFilter), `picklist-${(p.file_name || "result").replace(/\.[^.]+$/, "")}`)}
+                                  >
+                                    Export CSV
+                                  </button>
+                                </div>
+                                {renderPickTable(filterPickLines(expandedPicklist.lines, histPickFilter), 420)}
+                              </>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  ))}
+                  {picklistHistory.length === 0 && (
+                    <tr><td colSpan={13} style={{ textAlign: "center", padding: 28, color: "var(--muted)" }}>No picklists uploaded yet.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === "HISTORY" && auditView === "SESSIONS" && (
+          <div className="card">
+            <div className="pane-header">
+              <h3 style={{ margin: 0 }}>Audit History</h3>
+              <button className="btn btn-outline" onClick={exportAuditCSV}>Export CSV (all scan lines)</button>
+            </div>
+
+            <form
+              className="audit-filters"
+              onSubmit={(e) => { e.preventDefault(); loadAudit(1); }}
+            >
+              <div>
+                <label>Dock</label>
+                <select value={auditDock} onChange={(e) => setAuditDock(e.target.value)}>
+                  <option value="ALL">All docks</option>
+                  {DOCK_LIST.map((d) => <option key={d} value={d}>{d}</option>)}
+                </select>
+              </div>
+              <div>
+                <label>From (IST)</label>
+                <input type="date" value={auditFrom} onChange={(e) => setAuditFrom(e.target.value)} />
+              </div>
+              <div>
+                <label>To (IST)</label>
+                <input type="date" value={auditTo} onChange={(e) => setAuditTo(e.target.value)} />
+              </div>
+              <div>
+                <label>Status</label>
+                <select value={auditStatus} onChange={(e) => setAuditStatus(e.target.value)}>
+                  <option value="ALL">All</option>
+                  <option value="STAGING">Scanning</option>
+                  <option value="READY_FOR_LOADING">Staged · Ready</option>
+                  <option value="KEPT">Loading (Kept)</option>
+                  <option value="COMPLETED">Completed</option>
+                  <option value="VOIDED">Voided</option>
+                </select>
+              </div>
+              <div>
+                <label>Search (Billing / STO / OBD / Truck / Part)</label>
+                <input value={auditQuery} onChange={(e) => setAuditQuery(e.target.value)} placeholder="Type and press Enter" />
+              </div>
+              <button type="submit" className="btn btn-dark">Apply</button>
+            </form>
+
+            <div className="audit-presets">
+              <button type="button" className="chip" onClick={() => { const t = todayIST(); setAuditFrom(t); setAuditTo(t); loadAudit(1, { from: t, to: t }); }}>Today</button>
+              <button type="button" className="chip" onClick={() => { const f = daysAgoIST(6), t = todayIST(); setAuditFrom(f); setAuditTo(t); loadAudit(1, { from: f, to: t }); }}>Last 7 days</button>
+              <button type="button" className="chip" onClick={() => { const f = daysAgoIST(29), t = todayIST(); setAuditFrom(f); setAuditTo(t); loadAudit(1, { from: f, to: t }); }}>Last 30 days</button>
+              <button type="button" className="chip" onClick={() => { setAuditFrom(""); setAuditTo(""); loadAudit(1, { from: "", to: "" }); }}>All dates</button>
+            </div>
+
+            {errorMsg && <div className="error-box">{errorMsg}</div>}
+
+            <div className="table-wrap" style={{ maxHeight: 640 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th></th>
                     <th>Dock</th>
                     <th>Status</th>
                     <th>Billing Doc #</th>
                     <th>STO #</th>
                     <th>OBD #</th>
                     <th>Truck #</th>
-                    <th>Total Units</th>
-                    <th>Completed At (IST)</th>
+                    <th>Lines</th>
+                    <th>Parts</th>
+                    <th>Units</th>
+                    <th>Started (IST)</th>
+                    <th>Locked (IST)</th>
+                    <th>Closed (IST)</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {historyRows.map((h) => (
-                    <tr key={h.session_id}>
-                      <td className="mono">{h.dock_number}</td>
-                      <td>{h.status}</td>
-                      <td className="mono">{h.billing_doc_number || "-"}</td>
-                      <td className="mono">{h.sto_number || "-"}</td>
-                      <td className="mono">{h.obd_number || "-"}</td>
-                      <td className="mono">{h.truck_number || "-"}</td>
-                      <td className="mono">{h.total_qty}</td>
-                      <td>{formatISTDateTime(h.completed_at)}</td>
-                    </tr>
+                  {(auditData?.rows || []).map((h) => (
+                    <React.Fragment key={h.session_id}>
+                      <tr className="audit-row" onClick={() => toggleSessionDetail(h.session_id)}>
+                        <td>{expandedSessionId === h.session_id ? "▾" : "▸"}</td>
+                        <td className="mono">{h.dock_number}</td>
+                        <td>{STATUS_LABELS[h.status] || h.status}</td>
+                        <td className="mono">{h.billing_doc_number || "-"}</td>
+                        <td className="mono">{h.sto_number || "-"}</td>
+                        <td className="mono">{h.obd_number || "-"}</td>
+                        <td className="mono">{h.truck_number || "-"}</td>
+                        <td className="mono">{h.line_count}</td>
+                        <td className="mono">{h.part_count}</td>
+                        <td className="mono">{h.total_qty}</td>
+                        <td style={{ fontSize: 12 }}>{formatISTDateTime(h.created_at)}</td>
+                        <td style={{ fontSize: 12 }}>{formatISTDateTime(h.locked_at)}</td>
+                        <td style={{ fontSize: 12 }}>{formatISTDateTime(h.completed_at)}</td>
+                      </tr>
+                      {expandedSessionId === h.session_id && (
+                        <tr>
+                          <td colSpan={13} style={{ background: "#f8fafc" }}>
+                            {!expandedDetail ? (
+                              <div style={{ padding: 10, color: "var(--muted)" }}>Loading scan lines…</div>
+                            ) : (
+                              <div className="split-panes">
+                                <div>
+                                  <div className="pane-title" style={{ marginBottom: 6 }}>All Scanned Lines ({expandedDetail.rawLines.length})</div>
+                                  <table>
+                                    <thead>
+                                      <tr><th>#</th><th>Part Number</th><th>Description</th><th>Qty</th><th>Method</th><th>Scanned (IST)</th></tr>
+                                    </thead>
+                                    <tbody>
+                                      {expandedDetail.rawLines.map((r: any, i: number) => (
+                                        <tr key={r.scan_id}>
+                                          <td>{i + 1}</td>
+                                          <td className="mono">{r.part_number}</td>
+                                          <td>{r.description}</td>
+                                          <td className="mono">{r.quantity}</td>
+                                          <td>{renderMethodBadge(r.entry_method)}</td>
+                                          <td style={{ fontSize: 12 }}>{formatISTDateTime(r.scanned_at)}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                                <div>
+                                  <div className="pane-title" style={{ marginBottom: 6 }}>Consolidated ({expandedDetail.consolidated.length} SKUs)</div>
+                                  <table>
+                                    <thead>
+                                      <tr><th>Part Number</th><th>Description</th><th>Scans</th><th>Qty</th></tr>
+                                    </thead>
+                                    <tbody>
+                                      {expandedDetail.consolidated.map((c: any) => (
+                                        <tr key={c.part_number}>
+                                          <td className="mono">{c.part_number}</td>
+                                          <td>{c.description}</td>
+                                          <td>{c.scan_count}</td>
+                                          <td className="mono">{c.total_quantity}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   ))}
+                  {auditData && auditData.rows.length === 0 && (
+                    <tr><td colSpan={13} style={{ textAlign: "center", padding: 28, color: "var(--muted)" }}>No dock sessions match these filters.</td></tr>
+                  )}
                 </tbody>
               </table>
             </div>
+
+            {auditData && auditData.total > 0 && (
+              <div className="audit-pager">
+                <span>
+                  Showing {(auditData.page - 1) * auditData.pageSize + 1}–{Math.min(auditData.page * auditData.pageSize, auditData.total)} of {auditData.total} sessions
+                </span>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button className="btn btn-outline" disabled={auditPage <= 1} onClick={() => loadAudit(auditPage - 1)}>‹ Prev</button>
+                  <button className="btn btn-outline" disabled={auditPage * auditData.pageSize >= auditData.total} onClick={() => loadAudit(auditPage + 1)}>Next ›</button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
